@@ -1,0 +1,186 @@
+namespace uuix
+
+/// Package version matching the Crystal `uuix` port.
+pub const VERSION: str = "0.2.0"
+
+/// Default random byte pool size (4096 bytes = 256 UUIDs per OS entropy refill).
+pub const BUFFER_SIZE: u64 = 4096
+
+/// Length in bytes of a canonical hyphenated UUID string (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`).
+pub const UUID_LEN: u64 = 36
+
+/// Precomputed lowercase hexadecimal byte pairs (`"00"`..`"ff"`) in `.rodata`.
+/// Byte `b` maps to `HEX_PAIRS[b * 2]` and `HEX_PAIRS[b * 2 + 1]`.
+const HEX_PAIRS: [u8; 512] = b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+
+/// Buffered cryptographic UUID v4 generator.
+///
+/// Allocates a pool of random bytes up front (4096 bytes by default, supplying 256 UUIDs)
+/// from `std.sys.Random` and slices 16-byte chunks sequentially before refilling.
+pub struct Generator {
+    priv buf: Vec<u8>
+    priv idx: u64
+    priv size: u64
+}
+
+/// Creates a generator with the default [[BUFFER_SIZE]] (4096 bytes, 256 UUIDs per refill).
+pub fn Generator.new() -> Generator {
+    Generator { buf: [], idx: 0, size: BUFFER_SIZE }
+}
+
+/// Creates a generator that refills `size` random bytes at a time (at least 16 bytes).
+pub fn Generator.with_buffer_size(size: u64) -> Generator requires size >= 16 {
+    Generator { buf: [], idx: 0, size }
+}
+
+/// Configured refill size in bytes.
+pub fn Generator.buffer_size(g: Generator) -> u64 {
+    g.size
+}
+
+/// Number of unused random bytes currently buffered.
+pub fn Generator.remaining(g: Generator) -> u64 {
+    if g.idx >= g.buf.len() { 0 } else { g.buf.len() - g.idx }
+}
+
+/// Ensures at least 16 unread random bytes are buffered and returns the starting offset.
+@inline
+priv fn next_chunk_offset(mut g: Generator) -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    if g.buf.len() < 16 || g.idx > g.buf.len() - 16 {
+        refill(mut g)?
+    }
+    let start = g.idx
+    g.idx = start + 16
+    start
+}
+
+@cold
+priv fn refill(mut g: Generator) needs { std.sys.Random } fails { std.os.Errno } {
+    let fresh = std.sys.Random.bytes(g.size)?
+    if fresh.len() < 16 {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    g.buf = move fresh
+    g.idx = 0
+}
+
+@inline(always)
+priv fn put_hex(mut out: [u8], pos: u64, byte: u8) {
+    let hi = byte.to_u64() << 1
+    out[pos] = HEX_PAIRS[hi]
+    out[pos + 1] = HEX_PAIRS[hi + 1]
+}
+
+/// Formats 16 bytes into a canonical 36-byte lowercase UUID v4 ASCII representation,
+/// applying the RFC 9562 / RFC 4122 version 4 and variant 1 bit masks.
+@inline
+pub fn format_into(bytes: [u8], mut out: [u8]) requires bytes.len() >= 16 && out.len() >= UUID_LEN {
+    put_hex(mut out, 0, bytes[0])
+    put_hex(mut out, 2, bytes[1])
+    put_hex(mut out, 4, bytes[2])
+    put_hex(mut out, 6, bytes[3])
+    out[8] = '-'
+    put_hex(mut out, 9, bytes[4])
+    put_hex(mut out, 11, bytes[5])
+    out[13] = '-'
+    put_hex(mut out, 14, (bytes[6] & 0x0f) | 0x40)
+    put_hex(mut out, 16, bytes[7])
+    out[18] = '-'
+    put_hex(mut out, 19, (bytes[8] & 0x3f) | 0x80)
+    put_hex(mut out, 21, bytes[9])
+    out[23] = '-'
+    put_hex(mut out, 24, bytes[10])
+    put_hex(mut out, 26, bytes[11])
+    put_hex(mut out, 28, bytes[12])
+    put_hex(mut out, 30, bytes[13])
+    put_hex(mut out, 32, bytes[14])
+    put_hex(mut out, 34, bytes[15])
+}
+
+/// Formats 16 bytes as a canonical 36-character lowercase UUID v4 string,
+/// applying the RFC 9562 / RFC 4122 version 4 and variant 1 bit masks.
+@inline
+pub fn format(bytes: [u8]) -> str requires bytes.len() >= 16 {
+    let out: [u8; 36] = [0u8; 36]
+    format_into(bytes, mut out)
+    try { std.bytes.to_str_ascii(out)? } catch { std.Malformed { .. } => unreachable_ascii() }
+}
+
+@cold
+priv fn unreachable_ascii() -> str {
+    assert false
+    ""
+}
+
+/// Generates a random UUID v4 string (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`).
+pub fn Generator.random(mut g: Generator) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let start = next_chunk_offset(mut g)?
+    format(g.buf.view_of()[start..start + 16])
+}
+
+/// Writes a random UUID v4 as 36 ASCII bytes into `out` without allocating a `str`.
+pub fn Generator.write_into(mut g: Generator, mut out: [u8])
+    needs { std.sys.Random }
+    fails { std.os.Errno }
+    requires out.len() >= UUID_LEN
+{
+    let start = next_chunk_offset(mut g)?
+    format_into(g.buf.view_of()[start..start + 16], mut out)
+}
+
+/// Generates 16 random bytes with RFC 9562 / RFC 4122 version 4 and variant 1 bits set.
+pub fn Generator.random_bytes(mut g: Generator) -> [u8; 16] needs { std.sys.Random } fails { std.os.Errno } {
+    let start = next_chunk_offset(mut g)?
+    let src = g.buf.view_of()[start..start + 16]
+    let out: [u8; 16] = [
+        src[0],
+        src[1],
+        src[2],
+        src[3],
+        src[4],
+        src[5],
+        (src[6] & 0x0f) | 0x40,
+        src[7],
+        (src[8] & 0x3f) | 0x80,
+        src[9],
+        src[10],
+        src[11],
+        src[12],
+        src[13],
+        src[14],
+        src[15],
+    ]
+    out
+}
+
+/// Ambient service for generating buffered UUID v4 values without threading a [[Generator]].
+pub shareable service Pool {
+    /// Generates a canonical lowercase UUID v4 string.
+    fn random() -> str fails { std.os.Errno }
+
+    /// Generates 16 UUID v4 bytes with version 4 and variant 1 bits set.
+    fn random_bytes() -> [u8; 16] fails { std.os.Errno }
+}
+
+/// Thread-safe buffered [[Pool]] backed by `std.sys.Random` with a 4096-byte pool.
+pub layer Pool.Buffered: Pool needs { std.sys.Random } {
+    let state: Shared<Mutex<Generator>> = Shared.new_mutex(Generator.new())
+
+    fn random() -> str fails { std.os.Errno } {
+        state.with_mutex { gen => gen.random()? }
+    }
+
+    fn random_bytes() -> [u8; 16] fails { std.os.Errno } {
+        state.with_mutex { gen => gen.random_bytes()? }
+    }
+}
+
+/// Generates a random UUID v4 string using the provided [[Pool]] service.
+pub fn random() -> str needs { Pool } fails { std.os.Errno } {
+    Pool.random()?
+}
+
+/// Generates 16 random UUID v4 bytes using the provided [[Pool]] service.
+pub fn random_bytes() -> [u8; 16] needs { Pool } fails { std.os.Errno } {
+    Pool.random_bytes()?
+}

@@ -1,0 +1,115 @@
+namespace uuix.benchmark
+
+const ITERS: u64 = 1_000_000
+
+priv fn report_row(label: str, elapsed_ns: u64, allocs: u64, bytes: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ns_per_op_x10 = (elapsed_ns * 10) / ITERS
+    let whole_ns = ns_per_op_x10 / 10
+    let tenths_ns = ns_per_op_x10 % 10
+    let ops_per_sec = if elapsed_ns > 0 { (ITERS * 1_000_000_000) / elapsed_ns } else { 0 }
+    let allocs_per_op_x100 = (allocs * 100) / ITERS
+    let allocs_whole = allocs_per_op_x100 / 100
+    let allocs_frac = allocs_per_op_x100 % 100
+    let bytes_per_op = bytes / ITERS
+    let allocs_frac_str = if allocs_frac < 10 { "0$allocs_frac" } else { "$allocs_frac" }
+    let line = "$label  $whole_ns.${tenths_ns} ns/op  ($ops_per_sec ops/s)  $allocs_whole.$allocs_frac_str allocs/op  $bytes_per_op B/op\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+/// Runs a live `std.sys.Random.Live` benchmark comparing `uuix` against `std.Uuid.v4`.
+pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("uuix live OS entropy benchmark ($ITERS iterations each)\n\n")?
+
+        // 1. uuix.Generator.random()
+        let gen = uuix.Generator.new()
+        let warm1 = gen.random()?
+        let _ = warm1.byte(0).to_u64().black_box()
+        let a0 = std.perf.heap_allocs()
+        let b0 = std.perf.heap_bytes()
+        let t0 = std.perf.now_ns()
+        let sink1: u64 = 0
+        for _ in 0..ITERS {
+            let id = gen.random()?
+            sink1 = sink1.wrapping_add(id.byte(0).to_u64())
+        }
+        let dt1 = std.perf.now_ns() - t0
+        let da1 = std.perf.heap_allocs() - a0
+        let db1 = std.perf.heap_bytes() - b0
+        let _ = sink1.black_box()
+        report_row("uuix.Generator.random    ", dt1, da1, db1)?
+
+        // 2. uuix.Generator.write_into()
+        let gen2 = uuix.Generator.new()
+        let out: [u8; 36] = [0u8; 36]
+        gen2.write_into(mut out)?
+        let a1 = std.perf.heap_allocs()
+        let b1 = std.perf.heap_bytes()
+        let t1 = std.perf.now_ns()
+        let sink2: u64 = 0
+        for _ in 0..ITERS {
+            gen2.write_into(mut out)?
+            sink2 = sink2.wrapping_add(out[0].to_u64())
+        }
+        let dt2 = std.perf.now_ns() - t1
+        let da2 = std.perf.heap_allocs() - a1
+        let db2 = std.perf.heap_bytes() - b1
+        let _ = sink2.black_box()
+        report_row("uuix.Generator.write_into", dt2, da2, db2)?
+
+        // 3. uuix.random() via Pool.Buffered service
+        provide { uuix.Pool.Buffered } {
+            let warm3 = uuix.random()?
+            let _ = warm3.byte(0).to_u64().black_box()
+            let a2 = std.perf.heap_allocs()
+            let b2 = std.perf.heap_bytes()
+            let t2 = std.perf.now_ns()
+            let sink3: u64 = 0
+            for _ in 0..ITERS {
+                let id = uuix.random()?
+                sink3 = sink3.wrapping_add(id.byte(0).to_u64())
+            }
+            let dt3 = std.perf.now_ns() - t2
+            let da3 = std.perf.heap_allocs() - a2
+            let db3 = std.perf.heap_bytes() - b2
+            let _ = sink3.black_box()
+            report_row("uuix.random (Pool)       ", dt3, da3, db3)?
+        }
+
+        // 4. std.Uuid.v4().text()
+        let warm4 = std.Uuid.v4()?.text()
+        let _ = warm4.byte(0).to_u64().black_box()
+        let a3 = std.perf.heap_allocs()
+        let b3 = std.perf.heap_bytes()
+        let t3 = std.perf.now_ns()
+        let sink4: u64 = 0
+        for _ in 0..ITERS {
+            let id = std.Uuid.v4()?.text()
+            sink4 = sink4.wrapping_add(id.byte(0).to_u64())
+        }
+        let dt4 = std.perf.now_ns() - t3
+        let da4 = std.perf.heap_allocs() - a3
+        let db4 = std.perf.heap_bytes() - b3
+        let _ = sink4.black_box()
+        report_row("std.Uuid.v4().text()     ", dt4, da4, db4)?
+
+        if dt1 > 0 && dt4 > 0 {
+            let speedup_x100 = (dt4 * 100) / dt1
+            let sp_whole = speedup_x100 / 100
+            let sp_frac = speedup_x100 % 100
+            let sp_frac_str = if sp_frac < 10 { "0$sp_frac" } else { "$sp_frac" }
+            std.sys.Stdio.write_out("\nuuix.Generator.random is $sp_whole.${sp_frac_str}x faster than std.Uuid.v4().text()\n")?
+        }
+
+        0
+    } catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("random error: errno $code")
+            1
+        }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("io error (${std.text.show(kind)}): $path")
+            1
+        }
+    }
+}

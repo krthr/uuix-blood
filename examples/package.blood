@@ -1,0 +1,8 @@
+Package {
+    name: "uuix-benchmark"
+    version: "0.2.0"
+    entry: "uuix.benchmark.main"
+    deps: [
+        Dep { name: "uuix", source: .Path { path: ".." }, caps: [.Random] }
+    ]
+}

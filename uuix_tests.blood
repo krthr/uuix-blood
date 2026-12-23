@@ -1,0 +1,243 @@
+namespace uuix
+
+priv fn is_lower_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+priv fn assert_valid_v4(id: str) {
+    assert id.len() == UUID_LEN
+    for i in 0..UUID_LEN {
+        let b = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            assert b == '-'
+        } else {
+            assert is_lower_hex(b)
+        }
+    }
+    assert id.byte(14) == '4'
+    let variant = id.byte(19)
+    assert variant == '8' || variant == '9' || variant == 'a' || variant == 'b'
+
+    let parsed = std.Uuid.parse(id) ?? std.Uuid.nil()
+    assert parsed.version() == 4
+    assert parsed.text() == id
+}
+
+/// Deterministic `std.sys.Random` layer that tracks refill calls and emits distinct sequential bytes.
+priv layer CountingRandom: std.sys.Random {
+    let calls: Atomic<u64> = Atomic.new(0u64)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let call_num = calls.fetch_add(1, .SeqCst)
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        for i in 0..n {
+            let v = ((call_num * 31) + i) & 0xff
+            out.push(v.to_u8())
+        }
+        out
+    }
+}
+
+/// Test layer that reports a short read (< 16 bytes) from the entropy source.
+priv layer ShortRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let _ = n
+        let out: Vec<u8> = [1, 2, 3, 4]
+        out
+    }
+}
+
+/// Test layer that always fails with `EAGAIN`.
+priv layer FailingRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let _ = n
+        fail std.os.Errno { code: std.os.EAGAIN }
+    }
+}
+
+/// Counting random layer exposing its shared refill counter to the test.
+priv layer ObservedRandom(move calls: Shared<Atomic<u64>>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let call_num = calls.with { a => a.fetch_add(1, .SeqCst) }
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        for i in 0..n {
+            let v = ((call_num * 73) + i) & 0xff
+            out.push(v.to_u8())
+        }
+        out
+    }
+}
+
+test "format handles all-zero, all-ff, and sequential byte vectors" {
+    let zeros: [u8; 16] = [0u8; 16]
+    assert format(zeros) == "00000000-0000-4000-8000-000000000000"
+
+    let ones: [u8; 16] = [0xffu8; 16]
+    assert format(ones) == "ffffffff-ffff-4fff-bfff-ffffffffffff"
+
+    let seq: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    assert format(seq) == "00010203-0405-4607-8809-0a0b0c0d0e0f"
+}
+
+test "format enforces version 4 and variant 1 for every possible byte 6 and byte 8" {
+    let raw: [u8; 16] = [0u8; 16]
+    for v in 0..256 {
+        raw[6] = v.to_u8()
+        raw[8] = v.to_u8()
+        let id = format(raw)
+        assert_valid_v4(id)
+    }
+}
+
+test "format_into writes exact 36 ASCII bytes" {
+    let raw: [u8; 16] = [0xbc, 0x52, 0x4c, 0xd7, 0x5e, 0xc3, 0x08, 0xc4, 0x1b, 0xcc, 0xe9, 0x01, 0x3c, 0x69, 0xdd, 0x6e]
+    let out: [u8; 36] = [0u8; 36]
+    format_into(raw, mut out)
+    let text = std.bytes.to_str_ascii(out)?
+    assert text == "bc524cd7-5ec3-48c4-9bcc-e9013c69dd6e"
+}
+
+test "Generator.random returns 36-char valid UUID v4 strings" {
+    provide { std.sys.Random.Live } {
+        let gen = Generator.new()
+        assert gen.buffer_size() == BUFFER_SIZE
+        assert gen.remaining() == 0
+
+        let first = gen.random()?
+        assert_valid_v4(first)
+        assert gen.remaining() == BUFFER_SIZE - 16
+
+        let second = gen.random()?
+        assert_valid_v4(second)
+        assert first != second
+        assert gen.remaining() == BUFFER_SIZE - 32
+    }
+}
+
+test "Generator refills only once per 256 UUIDs with default 4096-byte buffer" {
+    let calls = Shared.new_atomic(0u64)
+    defer Shared.release_atomic(move calls)
+
+    provide { ObservedRandom(calls.share()) } {
+        let gen = Generator.new()
+        assert calls.with { a => a.load(.SeqCst) } == 0
+
+        for _ in 0..256 {
+            let id = gen.random()?
+            assert_valid_v4(id)
+        }
+        assert calls.with { a => a.load(.SeqCst) } == 1
+        assert gen.remaining() == 0
+
+        let id257 = gen.random()?
+        assert_valid_v4(id257)
+        assert calls.with { a => a.load(.SeqCst) } == 2
+        assert gen.remaining() == BUFFER_SIZE - 16
+    }
+}
+
+test "Generator handles custom and non-multiple-of-16 buffer sizes" {
+    let calls = Shared.new_atomic(0u64)
+    defer Shared.release_atomic(move calls)
+
+    provide { ObservedRandom(calls.share()) } {
+        let gen = Generator.with_buffer_size(24)
+        assert gen.buffer_size() == 24
+
+        let a = gen.random()?
+        assert_valid_v4(a)
+        assert calls.with { a => a.load(.SeqCst) } == 1
+        assert gen.remaining() == 8
+
+        let b = gen.random()?
+        assert_valid_v4(b)
+        assert calls.with { a => a.load(.SeqCst) } == 2
+        assert gen.remaining() == 8
+    }
+}
+
+test "Generator produces 512 unique valid UUIDs across buffer refills" {
+    provide { std.sys.Random.Live } {
+        let gen = Generator.new()
+        let seen: Set<str> = Set.new()
+        for _ in 0..512 {
+            let id = gen.random()?
+            assert_valid_v4(id)
+            assert seen.insert(move id)
+        }
+        assert seen.len() == 512
+    }
+}
+
+test "Generator.random_bytes sets RFC 9562 v4 version and variant bits" {
+    provide { CountingRandom } {
+        let gen = Generator.new()
+        for _ in 0..32 {
+            let raw = gen.random_bytes()?
+            assert (raw[6] & 0xf0) == 0x40
+            assert (raw[8] & 0xc0) == 0x80
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_buffered_zero_alloc(mut gen: Generator, mut out: [u8]) needs { std.sys.Random } fails { std.os.Errno } {
+    gen.write_into(mut out)?
+}
+
+test "Generator.write_into performs zero heap allocations on buffered fast path" {
+    provide { CountingRandom } {
+        let gen = Generator.new()
+        let out: [u8; 36] = [0u8; 36]
+        // Warm up the 4096-byte pool once.
+        gen.write_into(mut out)?
+        // Remaining 255 UUIDs in the pool require zero heap allocations.
+        for _ in 0..16 {
+            write_buffered_zero_alloc(mut gen, mut out)?
+            let s = std.bytes.to_str_ascii(out)?
+            assert_valid_v4(s)
+        }
+    }
+}
+
+test "Generator fails with EIO when Random returns fewer than 16 bytes" {
+    provide { ShortRandom } {
+        let gen = Generator.new()
+        let code = try {
+            let _ = gen.random()?
+            0
+        } catch {
+            std.os.Errno { code } => code
+        }
+        assert code == std.os.EIO
+    }
+}
+
+test "Generator propagates underlying std.sys.Random errors" {
+    provide { FailingRandom } {
+        let gen = Generator.new()
+        let code = try {
+            let _ = gen.random()?
+            0
+        } catch {
+            std.os.Errno { code } => code
+        }
+        assert code == std.os.EAGAIN
+    }
+}
+
+test "Pool.Buffered service provides ambient uuix.random and uuix.random_bytes" {
+    provide { std.sys.Random.Live, Pool.Buffered } {
+        let seen: Set<str> = Set.new()
+        for _ in 0..300 {
+            let id = random()?
+            assert_valid_v4(id)
+            assert seen.insert(move id)
+        }
+        assert seen.len() == 300
+
+        let raw = random_bytes()?
+        assert (raw[6] & 0xf0) == 0x40
+        assert (raw[8] & 0xc0) == 0x80
+    }
+}
