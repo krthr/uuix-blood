@@ -1,10 +1,10 @@
-namespace uuix
+namespace uuix.benchmark
 
 pub fn bench_format(mut b: std.perf.Bencher) -> u64 {
     let raw: [u8; 16] = [0xbc, 0x52, 0x4c, 0xd7, 0x5e, 0xc3, 0x08, 0xc4, 0x1b, 0xcc, 0xe9, 0x01, 0x3c, 0x69, 0xdd, 0x6e]
     let acc: u64 = 0
     while b.step() {
-        let id = format(raw)
+        let id = uuix.format(raw)
         acc = acc.wrapping_add(id.byte(0).to_u64())
     }
     acc.black_box()
@@ -15,7 +15,7 @@ pub fn bench_format_into(mut b: std.perf.Bencher) -> u64 {
     let out: [u8; 36] = [0u8; 36]
     let acc: u64 = 0
     while b.step() {
-        format_into(raw, mut out)
+        uuix.format_into(raw, mut out)
         acc = acc.wrapping_add(out[0].to_u64())
     }
     acc.black_box()
@@ -23,7 +23,7 @@ pub fn bench_format_into(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_generator_fixed(mut b: std.perf.Bencher) -> u64 {
     provide { std.sys.Random.Fixed } {
-        let gen = Generator.new()
+        let gen = uuix.Generator.new()
         let acc: u64 = 0
         while b.step() {
             let n = try {

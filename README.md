@@ -16,7 +16,7 @@ All generated UUIDs conform to RFC 9562 §5.4 / RFC 4122 v4 (`version = 4`, `var
 ## Installation
 
 ```sh
-blood pkg add github:krthr/uuix-blood@v0.2.0 --caps Random
+blood pkg add github:krthr/uuix-blood@v0.2.0 --name uuix --caps Random
 blood pkg lock
 ```
 
@@ -26,7 +26,7 @@ Or add it to your `package.blood`:
 deps: [
     Dep {
         name: "uuix"
-        source: .Git { url: "https://github.com/krthr/uuix-blood", tag: "v0.2.0" }
+        source: .Git { url: "https://github.com/krthr/uuix-blood.git", tag: "v0.2.0" }
         caps: [.Random]
     }
 ]
